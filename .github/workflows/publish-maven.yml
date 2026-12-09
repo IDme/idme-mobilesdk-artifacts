@@ -1,0 +1,83 @@
+# Publishes an Android SDK Maven package to this repo's GitHub Packages registry.
+
+name: Publish Maven Package
+run-name: Publish Maven ${{ inputs.staging_release }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      staging_release:
+        description: 'Draft release holding the Maven files (maven-staging-...)'
+        required: true
+        type: string
+
+permissions: {}
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      packages: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      STAGING_RELEASE: ${{ inputs.staging_release }}
+    steps:
+      - name: Validate staging release
+        id: validate
+        run: |
+          if [[ ! "$STAGING_RELEASE" =~ ^maven-staging-[A-Za-z0-9._-]+$ ]]; then
+            echo "::error::Unexpected release name"
+            exit 1
+          fi
+          if [[ "$(gh release view "$STAGING_RELEASE" --json isDraft --jq .isDraft)" != "true" ]]; then
+            echo "::error::$STAGING_RELEASE is not a draft release"
+            exit 1
+          fi
+
+      - name: Download staged files
+        run: gh release download "$STAGING_RELEASE" --dir staged
+
+      - name: Upload to GitHub Packages
+        working-directory: staged
+        run: |
+          pom=$(find . -maxdepth 1 -name '*.pom' | head -1)
+          if [[ -z "$pom" ]]; then
+            echo "::error::No POM in $STAGING_RELEASE"
+            exit 1
+          fi
+          group_id=$(grep -oP '<groupId>\K[^<]+' "$pom" | head -1)
+          artifact_id=$(grep -oP '<artifactId>\K[^<]+' "$pom" | head -1)
+          version=$(grep -oP '<version>\K[^<]+' "$pom" | head -1)
+          base="https://maven.pkg.github.com/${GITHUB_REPOSITORY}/${group_id//.//}/${artifact_id}/${version}"
+          echo "Publishing ${group_id}:${artifact_id}:${version}"
+
+          put() {
+            local code
+            code=$(curl -s -o "$RUNNER_TEMP/put.out" -w '%{http_code}' -X PUT \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "Content-Type: application/octet-stream" \
+              --data-binary "@$1" "${base}/$2")
+            echo "PUT $2: HTTP ${code}"
+            if [[ "$code" -lt 200 || "$code" -ge 300 ]]; then
+              cat "$RUNNER_TEMP/put.out"
+              return 1
+            fi
+          }
+
+          put "${artifact_id}-${version}.pom" "${artifact_id}-${version}.pom"
+          put "${artifact_id}-${version}.aar" "${artifact_id}-${version}.aar"
+          for f in "${artifact_id}-${version}.module" "${artifact_id}-${version}.intoto.jsonl"; do
+            if [[ -f "$f" ]]; then
+              put "$f" "$f" || echo "::warning::Optional file $f was not published"
+            fi
+          done
+          if [[ -s attest.json ]]; then
+            put attest.json "${artifact_id}-${version}-attest.json" || echo "::warning::Legacy attestation was not published"
+          fi
+
+      - name: Delete staging release
+        if: always() && steps.validate.outcome == 'success'
+        run: gh release delete "$STAGING_RELEASE" --yes
